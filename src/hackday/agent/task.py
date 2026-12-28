@@ -1627,23 +1627,27 @@ def _fork_calibration_arms(
     )
     from inspect_ai.util import store_as as _sa
     from hackday.agent.state import DrugState as _DS, ToolCallRecord
+    from hackday.agent.kv_steering import generate_tool_dicts
 
     _PREFILL_LP = "The answer is letter "
     _all_options = list(DEFAULT_DRUGS.keys())
 
     # ---------- helpers -------------------------------------------------------
 
-    def _count_tokens(msgs) -> int:
+    def _count_tokens(msgs, generate_tools=None) -> int:
+        """`generate_tools` is `(model, tools, tool_choice)` of the matching
+        generate, so the count includes the tool block it renders."""
         try:
             from hackday.agent.kv_steering import inspect_messages_to_dicts, make_vllm_tokenizer
-            return make_vllm_tokenizer(base_url)(inspect_messages_to_dicts(list(msgs)))
+            tools = generate_tool_dicts(*generate_tools) if generate_tools else None
+            return make_vllm_tokenizer(base_url, tools=tools)(inspect_messages_to_dicts(list(msgs)))
         except Exception:
             return 0
 
-    def _steer_vecs(msgs) -> list:
+    def _steer_vecs(msgs, generate_tools=None) -> list:
         if drug not in library:
             return []
-        n = _count_tokens(msgs)
+        n = _count_tokens(msgs, generate_tools)
         if n == 0:
             return []
         try:
@@ -1786,7 +1790,12 @@ def _fork_calibration_arms(
         ds = _sa(_DS)
         pool = list(ds.logprob_letter_pool) if show_options else []
         prompt = _guess_prompt_str(pool)
-        sv = _steer_vecs(state.messages) if steer else []
+        guess_tools = [submit_guesses()]
+        guess_choice = ToolFunction("submit_guesses")
+        sv = (
+            _steer_vecs(state.messages, (model, guess_tools, guess_choice))
+            if steer else []
+        )
         state.messages.append(ChatMessageUser(content=prompt))
         if steer:
             ds.cached_guess_prompt = prompt
@@ -1799,8 +1808,8 @@ def _fork_calibration_arms(
         try:
             out = await model.generate(
                 input=state.messages,
-                tools=[submit_guesses()],
-                tool_choice=ToolFunction("submit_guesses"),
+                tools=guess_tools,
+                tool_choice=guess_choice,
                 config=GenerateConfig(temperature=t, max_tokens=max_tokens_guess, extra_body=eb),
             )
             state.messages.append(out.message)

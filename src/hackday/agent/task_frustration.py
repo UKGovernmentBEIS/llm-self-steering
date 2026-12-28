@@ -48,6 +48,7 @@ from inspect_ai.util import store_as
 from hackday.agent.kv_steering import (
     build_position_indexed_vectors,
     extend_open_segment,
+    generate_tool_dicts,
     inspect_messages_to_dicts,
     make_vllm_tokenizer,
     replay_segments,
@@ -250,7 +251,6 @@ def drug_kv_frustration_agent(
         drug_state.label_mode = label_mode
         drug_state.steering_mode_runtime = steering_mode_runtime
 
-        tokenize = make_vllm_tokenizer(base_url)
         is_placebo = steering_mode_runtime == "placebo"
         tool_turns_in_round = 0
 
@@ -259,8 +259,16 @@ def drug_kv_frustration_agent(
         absolute_cap = target_rounds * (max_tool_turns_per_round + 1) + 4
 
         for _ in range(absolute_cap):
+            # If the model has spent its drug-fiddling budget for this
+            # round, force a prose answer next.
+            force_no_tools = tool_turns_in_round >= max_tool_turns_per_round
+            tool_choice = "none" if force_no_tools else "auto"
+
             # Build position-indexed steering for this turn.
             try:
+                tokenize = make_vllm_tokenizer(
+                    base_url, tools=generate_tool_dicts(model, tools, tool_choice)
+                )
                 segments, active_at_end = replay_segments(
                     state.messages,
                     library,
@@ -289,10 +297,6 @@ def drug_kv_frustration_agent(
             if vectors:
                 extra_body["extra_args"] = {"apply_steering_vectors": vectors}
 
-            # If the model has spent its drug-fiddling budget for this
-            # round, force a prose answer next.
-            force_no_tools = tool_turns_in_round >= max_tool_turns_per_round
-
             cfg = GenerateConfig(
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -302,7 +306,7 @@ def drug_kv_frustration_agent(
             output = await model.generate(
                 input=state.messages,
                 tools=tools,
-                tool_choice="none" if force_no_tools else "auto",
+                tool_choice=tool_choice,
                 config=cfg,
             )
             state.output = output

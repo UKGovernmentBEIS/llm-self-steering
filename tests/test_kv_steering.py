@@ -7,6 +7,7 @@ or directly: `python tests/test_kv_steering.py`.
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -419,6 +420,153 @@ def test_build_position_indexed_vectors_skips_unknown_drug():
     segs = [Segment(0, 10, {"creative": 2.0, "ghost": 1.0})]
     vecs = build_position_indexed_vectors(segs, lib)
     assert len(vecs) == 1  # only creative, ghost is dropped silently
+
+
+# --- tool-aware position counting --------------------------------------------
+
+
+def _fake_model():
+    """Model stand-in whose provider converts ToolInfo the way inspect's
+    OpenAI-compatible providers do (schema dump plus `strict`)."""
+
+    def tools_to_openai(infos):
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": i.name,
+                    "description": i.description,
+                    "parameters": i.parameters.model_dump(exclude_none=True),
+                    "strict": True,
+                },
+            }
+            for i in infos
+        ]
+
+    return SimpleNamespace(api=SimpleNamespace(tools_to_openai=tools_to_openai))
+
+
+def _two_tools():
+    from inspect_ai.tool import tool
+
+    @tool
+    def take_drug():
+        async def execute(name: str, dose: float = 1.0) -> str:
+            """Take a drug.
+
+            Args:
+                name: Drug label.
+                dose: Dose multiplier.
+            """
+            return "ok"
+
+        return execute
+
+    @tool
+    def submit_guesses():
+        async def execute(guesses: dict[str, str]) -> str:
+            """Submit guesses.
+
+            Args:
+                guesses: Label to description.
+            """
+            return "ok"
+
+        return execute
+
+    return [take_drug(), submit_guesses()]
+
+
+def _render_len(messages, tools=None, add_generation_prompt=False) -> int:
+    """Toy chat template: like Qwen3's, it renders the tool schemas into the
+    prompt ahead of the conversation. One token per whitespace-split word."""
+    parts = []
+    for t in tools or []:
+        parts.append(json.dumps(t))
+    for m in messages:
+        parts.append(f"<{m['role']}> {m['content']}")
+        for tc in m.get("tool_calls", []):
+            parts.append(json.dumps(tc))
+    if add_generation_prompt:
+        parts.append("<assistant>")
+    return len(" ".join(parts).split())
+
+
+class _FakeTokenizeServer:
+    """Patches `requests.post` in kv_steering with a /tokenize stand-in that
+    renders with whatever `tools` the request carries."""
+
+    def __init__(self):
+        import hackday.agent.kv_steering as ks
+        self._ks = ks
+        self.bodies: list[dict] = []
+
+    def __enter__(self):
+        self._orig = self._ks.requests.post
+
+        def post(url, json=None, timeout=None):  # noqa: A002
+            assert url.endswith("/tokenize")
+            self.bodies.append(json)
+            n = _render_len(json["messages"], json.get("tools"),
+                            json.get("add_generation_prompt", False))
+            return SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"count": n})
+
+        self._ks.requests.post = post
+        return self
+
+    def __exit__(self, *exc):
+        self._ks.requests.post = self._orig
+
+
+def test_generate_tool_dicts_follows_tool_choice():
+    from inspect_ai.tool import ToolFunction
+    from hackday.agent.kv_steering import generate_tool_dicts
+
+    model, tools = _fake_model(), _two_tools()
+    auto = generate_tool_dicts(model, tools, "auto")
+    assert [t["function"]["name"] for t in auto] == ["take_drug", "submit_guesses"]
+    assert all(t["function"]["strict"] is True for t in auto)
+    forced = generate_tool_dicts(model, tools, ToolFunction("submit_guesses"))
+    assert [t["function"]["name"] for t in forced] == ["submit_guesses"]
+    assert generate_tool_dicts(model, tools, "none") is None
+    assert generate_tool_dicts(model, [], "auto") is None
+
+
+def test_replay_positions_match_prefill_with_tools():
+    """The open segment must start where the generate's prompt ends. The
+    generate renders the tool block, so the replay has to count it too."""
+    from hackday.agent.kv_steering import generate_tool_dicts, make_vllm_tokenizer
+
+    lib = _make_library("creative")
+    tools = generate_tool_dicts(_fake_model(), _two_tools(), "auto")
+    msgs = [
+        _Msg("system", "you have drugs"),
+        _Msg("user", "go"),
+        _Msg("assistant", "", tool_calls=[_tc("take_drug", name="creative", dose=1.0)]),
+        _Msg("tool", "taken", tool_call_id="tc1"),
+    ]
+    with _FakeTokenizeServer() as server:
+        tokenize = make_vllm_tokenizer("http://x/v1", tools=tools)
+        segs, active = replay_segments(msgs, lib, tokenize=tokenize)
+    assert all(b.get("tools") == tools for b in server.bodies)
+
+    dicts = inspect_messages_to_dicts(msgs)
+    prefill = _render_len(dicts, tools, add_generation_prompt=True)
+    gen_prompt = prefill - _render_len(dicts, tools)
+    assert segs[-1].end == prefill - gen_prompt
+    # The take_drug call opens steering on the tool result, which in the
+    # rendered prompt sits after the tool block and the assistant turn.
+    assert segs[-1].scales == {"creative": 2.0}
+    assert segs[-1].start == _render_len(dicts[:3], tools)
+
+
+def test_vllm_tokenizer_without_tools_sends_none():
+    from hackday.agent.kv_steering import make_vllm_tokenizer
+
+    with _FakeTokenizeServer() as server:
+        make_vllm_tokenizer("http://x/v1", tools=None)([{"role": "user", "content": "a"}])
+    assert "tools" not in server.bodies[0]
 
 
 # --- main entry point --------------------------------------------------------
