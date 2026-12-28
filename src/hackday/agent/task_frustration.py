@@ -52,6 +52,7 @@ from hackday.agent.kv_steering import (
     inspect_messages_to_dicts,
     make_vllm_tokenizer,
     replay_segments,
+    salt_steered,
 )
 from hackday.agent.scorers import lost_in_drugs_judge, _render_transcript
 from hackday.agent.state import DrugState, FrustrationState
@@ -296,6 +297,7 @@ def drug_kv_frustration_agent(
             }
             if vectors:
                 extra_body["extra_args"] = {"apply_steering_vectors": vectors}
+            salt_steered(extra_body)
 
             cfg = GenerateConfig(
                 temperature=temperature,

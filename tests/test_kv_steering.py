@@ -569,6 +569,23 @@ def test_vllm_tokenizer_without_tools_sends_none():
     assert "tools" not in server.bodies[0]
 
 
+def test_salt_steered_only_salts_steered_requests():
+    from hackday.agent.kv_steering import STEERED_CACHE_SALT, salt_steered
+
+    steered = salt_steered({"extra_args": {"apply_steering_vectors": [object()]}})
+    assert steered["cache_salt"] == STEERED_CACHE_SALT
+    for unsteered in (
+        {},
+        {"chat_template_kwargs": {"enable_thinking": False}},
+        {"extra_args": {"skip_reading_prefix_cache": True}},
+        {"extra_args": {"apply_steering_vectors": []}},
+    ):
+        assert "cache_salt" not in salt_steered(unsteered)
+    # vllm rejects salts over 128 chars or containing @ / \ NUL.
+    assert len(STEERED_CACHE_SALT) <= 128
+    assert not set(STEERED_CACHE_SALT) & set("@/\\\x00")
+
+
 # --- main entry point --------------------------------------------------------
 
 if __name__ == "__main__":

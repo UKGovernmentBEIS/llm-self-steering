@@ -69,6 +69,21 @@ class Segment:
 Tokenizer = Callable[[Sequence[dict]], int]
 
 
+# Steered requests never read vllm's prefix cache (vllm-lens forces
+# skip_reading_prefix_cache), but vllm still caches their KV blocks under a
+# hash of the token ids alone, so an unsteered request with the same prefix
+# could be served steered KV. Salting steered requests gives their blocks
+# hashes that no unsteered request can match.
+STEERED_CACHE_SALT = "llm-self-steering-steered"
+
+
+def salt_steered(extra_body: dict) -> dict:
+    """Set `STEERED_CACHE_SALT` on `extra_body` if it carries steering vectors."""
+    if (extra_body.get("extra_args") or {}).get("apply_steering_vectors"):
+        extra_body["cache_salt"] = STEERED_CACHE_SALT
+    return extra_body
+
+
 def make_vllm_tokenizer(
     base_url: str,
     *,

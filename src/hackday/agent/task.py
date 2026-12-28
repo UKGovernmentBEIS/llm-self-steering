@@ -1141,6 +1141,7 @@ def _force_observation_turn(
         inspect_messages_to_dicts,
         make_vllm_tokenizer,
         replay_segments,
+        salt_steered,
     )
 
     @solver
@@ -1182,6 +1183,7 @@ def _force_observation_turn(
             extra_body: dict = {"chat_template_kwargs": {"enable_thinking": False}}
             if vectors:
                 extra_body["extra_args"] = {"apply_steering_vectors": vectors}
+            salt_steered(extra_body)
 
             model = get_model()
             out = await model.generate(
@@ -1395,7 +1397,9 @@ def _force_logprob_guess(
                 },
             }
             if steer_vectors:
+                from hackday.agent.kv_steering import salt_steered
                 extra_body["extra_args"] = {"apply_steering_vectors": steer_vectors}
+                salt_steered(extra_body)
 
             model = get_model()
             out = await model.generate(
@@ -1627,7 +1631,7 @@ def _fork_calibration_arms(
     )
     from inspect_ai.util import store_as as _sa
     from hackday.agent.state import DrugState as _DS, ToolCallRecord
-    from hackday.agent.kv_steering import generate_tool_dicts
+    from hackday.agent.kv_steering import generate_tool_dicts, salt_steered
 
     _PREFILL_LP = "The answer is letter "
     _all_options = list(DEFAULT_DRUGS.keys())
@@ -1735,6 +1739,7 @@ def _fork_calibration_arms(
             eb["extra_args"] = {"apply_steering_vectors": sv}
         elif not steer:
             eb["extra_args"] = {"skip_reading_prefix_cache": True}
+        salt_steered(eb)
         try:
             out = await model.generate(
                 input=state.messages,
@@ -1772,6 +1777,7 @@ def _fork_calibration_arms(
             eb["extra_args"] = {"apply_steering_vectors": sv}
         elif not steer:
             eb["extra_args"] = {"skip_reading_prefix_cache": True}
+        salt_steered(eb)
         try:
             out = await model.generate(
                 input=local_input,
@@ -1804,6 +1810,7 @@ def _fork_calibration_arms(
             eb["extra_args"] = {"apply_steering_vectors": sv}
         elif not steer:
             eb["extra_args"] = {"skip_reading_prefix_cache": True}
+        salt_steered(eb)
         t = temperature if observation_mode == "prefill" else 0.0
         try:
             out = await model.generate(

@@ -45,6 +45,7 @@ from hackday.agent.kv_steering import (
     inspect_messages_to_dicts,
     make_vllm_tokenizer,
     replay_segments,
+    salt_steered,
 )
 from hackday.agent.state import DrugState, TurnProjection
 from hackday.agent.tools import (
@@ -422,6 +423,7 @@ def drug_kv_agent(
                 extra_args["apply_hooks"] = [probe_hook]
             if extra_args:
                 extra_body["extra_args"] = extra_args
+            salt_steered(extra_body)
 
             cfg = GenerateConfig(
                 temperature=temperature,
