@@ -69,25 +69,82 @@ class Segment:
 Tokenizer = Callable[[Sequence[dict]], int]
 
 
-def make_vllm_tokenizer(base_url: str, *, timeout: float = 15.0) -> Tokenizer:
-    """A `Tokenizer` that hits vllm's `/tokenize` endpoint."""
+# Steered requests never read vllm's prefix cache (vllm-lens forces
+# skip_reading_prefix_cache), but vllm still caches their KV blocks under a
+# hash of the token ids alone, so an unsteered request with the same prefix
+# could be served steered KV. Salting steered requests gives their blocks
+# hashes that no unsteered request can match.
+STEERED_CACHE_SALT = "llm-self-steering-steered"
+
+
+def salt_steered(extra_body: dict) -> dict:
+    """Set `STEERED_CACHE_SALT` on `extra_body` if it carries steering vectors."""
+    if (extra_body.get("extra_args") or {}).get("apply_steering_vectors"):
+        extra_body["cache_salt"] = STEERED_CACHE_SALT
+    return extra_body
+
+
+def make_vllm_tokenizer(
+    base_url: str,
+    *,
+    tools: Sequence[dict] | None = None,
+    timeout: float = 15.0,
+) -> Tokenizer:
+    """A `Tokenizer` that hits vllm's `/tokenize` endpoint.
+
+    `tools` must be the OpenAI tool dicts the matching generate sends (see
+    `generate_tool_dicts`). The chat template renders them into the prompt
+    ahead of the conversation, so leaving them out undercounts every
+    position by the length of the tool block.
+    """
     server_root = base_url.replace("/v1", "").rstrip("/")
     url = f"{server_root}/tokenize"
+    tool_list = list(tools) if tools else None
 
     def tok(messages_dicts: Sequence[dict]) -> int:
-        r = requests.post(
-            url,
-            json={
-                "messages": list(messages_dicts),
-                "add_generation_prompt": False,
-                "add_special_tokens": False,
-            },
-            timeout=timeout,
-        )
+        body: dict = {
+            "messages": list(messages_dicts),
+            "add_generation_prompt": False,
+            "add_special_tokens": False,
+        }
+        if tool_list:
+            body["tools"] = tool_list
+        r = requests.post(url, json=body, timeout=timeout)
         r.raise_for_status()
         return int(r.json()["count"])
 
     return tok
+
+
+def generate_tool_dicts(
+    model: Any,
+    tools: Sequence[Any],
+    tool_choice: Any = "auto",
+) -> list[dict] | None:
+    """The OpenAI tool dicts `model.generate(tools=..., tool_choice=...)` sends.
+
+    Follows inspect's filtering (a `ToolFunction` choice sends only that
+    tool; "none" or an empty list sends none) and uses the provider's own
+    conversion, which adds `strict` and drops some schema fields. Both
+    change the rendered length, so a hand-built schema would not match.
+    """
+    from inspect_ai.tool import ToolDef, ToolFunction, ToolInfo
+
+    infos: list[ToolInfo] = []
+    for t in tools:
+        if not isinstance(t, ToolInfo):
+            tdef = t if isinstance(t, ToolDef) else ToolDef(t)
+            t = ToolInfo(
+                name=tdef.name,
+                description=tdef.description,
+                parameters=tdef.parameters,
+            )
+        infos.append(t)
+    if isinstance(tool_choice, ToolFunction):
+        infos = [t for t in infos if t.name == tool_choice.name]
+    if tool_choice == "none" or not infos:
+        return None
+    return [dict(t) for t in model.api.tools_to_openai(infos)]
 
 
 def inspect_messages_to_dicts(messages: Iterable[Any]) -> list[dict]:

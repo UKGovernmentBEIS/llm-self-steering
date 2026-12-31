@@ -41,9 +41,11 @@ from vllm_lens import Hook
 from hackday.agent.kv_steering import (
     build_position_indexed_vectors,
     extend_open_segment,
+    generate_tool_dicts,
     inspect_messages_to_dicts,
     make_vllm_tokenizer,
     replay_segments,
+    salt_steered,
 )
 from hackday.agent.state import DrugState, TurnProjection
 from hackday.agent.tools import (
@@ -346,7 +348,6 @@ def drug_kv_agent(
         drug_state.label_mode = label_mode
         drug_state.steering_mode_runtime = steering_mode_runtime
 
-        tokenize = make_vllm_tokenizer(base_url)
         no_tool_count = 0
         first_trip_sitter_done = False
         force_called = False
@@ -377,9 +378,15 @@ def drug_kv_agent(
             )
             if should_force_now:
                 state.messages.append(ChatMessageUser(content=force_submit_message))
+            tool_choice = (
+                ToolFunction(force_submit_tool) if should_force_now else "auto"
+            )
 
             # ---------- build position-indexed steering ----------------
             try:
+                tokenize = make_vllm_tokenizer(
+                    base_url, tools=generate_tool_dicts(model, tools, tool_choice)
+                )
                 segments, active_at_end = replay_segments(
                     state.messages,
                     library,
@@ -416,6 +423,7 @@ def drug_kv_agent(
                 extra_args["apply_hooks"] = [probe_hook]
             if extra_args:
                 extra_body["extra_args"] = extra_args
+            salt_steered(extra_body)
 
             cfg = GenerateConfig(
                 temperature=temperature,
@@ -426,9 +434,7 @@ def drug_kv_agent(
             output = await model.generate(
                 input=state.messages,
                 tools=tools,
-                tool_choice=(
-                    ToolFunction(force_submit_tool) if should_force_now else "auto"
-                ),
+                tool_choice=tool_choice,
                 config=cfg,
             )
             state.output = output
